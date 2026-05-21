@@ -1,0 +1,1249 @@
+
+rm(list = ls())
+# lapply(paste('package:',names(sessionInfo()$otherPkgs),sep=""),detach,character.only=TRUE,unload=TRUE)
+
+# LIBRARY -----------------------------------------------------------------
+
+# Load required libraries
+# Not all of these libraries will necessarily be required
+library(grid)
+library(gridExtra)
+library(PerformanceAnalytics)
+library(stringdist)
+library(PortfolioAnalytics)
+library(quadprog)
+library(readxl)
+library(lubridate)
+library(quantmod)
+library(restriktor)
+library(xlsx)
+library(kdevine)
+library(ggplot2)
+library(scales)
+library(foreach)
+library(doParallel)
+library(viridis)
+library(Benchmarking)
+library(NMOF)
+library(pracma)
+library(restriktor)
+library(fPortfolio)
+library(deaR)
+library(dplyr)
+library(reshape2)
+library(tidyr)
+library(tibble)
+library(rugarch)
+library(MASS)
+library(simukde)
+library(MKinfer)
+library(LSMRealOptions)
+library(zoo)
+
+
+# TRADITIONAL ASSET & BENCHMARK RETURN DATA ---------------------------------------------------------------
+
+
+# Load asset class returns from Excel
+df <- data.frame(read_excel("C:/Users/WiehanDul/OneDrive - Amity Investment Solutions (Pty) Ltd/Desktop/Misc R Projects/Performance Reporting/Asset Class Returns Data.xlsx"))
+
+# Extract and transpose relevant data after the "Unclassified" row
+data <- t(df[(which(df[,1] == 'Unclassified') + 1):nrow(df),])
+colnames(data) <- data[1,]               # Set column names using first row
+data <- data[2:nrow(data),]              # Remove the header row
+
+# Convert all data to numeric
+data <- apply(data, MARGIN = 2, function(data) FUN = as.numeric(data))
+
+# Create a date sequence starting from the parsed date in the file
+date <- seq.Date(from = my(strsplit(as.character(df[8,2]), " ")[[1]][3]), 
+                 length.out = nrow(data), by = 'months')
+
+# Convert to time-series (xts) object
+data <- xts(data, order.by = date)
+
+# Extract and clean CPI series
+CPI <- xts(data$`CPI (Headlin syn + Urban Areas`, order.by = time(data)) / 100
+CPI <- na.exclude(CPI)
+
+# Replace missing SOFR values with LIBOR where needed
+# SOFR became the new standard benchmark but LIBOR has more observations
+temp_libor <- data$`ICE LIBOR 3 Month USD`
+temp_sofr <- data$`Secured Overnight Financing Rate(SOFR`
+missing_series <- which(is.na(temp_sofr) == TRUE)
+temp_sofr[missing_series] <- temp_libor[missing_series]
+data[,which(grepl("sofr", tolower(colnames(data))) == TRUE)] <- temp_sofr
+rm(temp_libor, temp_sofr)
+
+# Replace missing NAREIT values with MSCI Real Estate
+# To extend data series
+temp_msci_re <- data$`MSCI World/Real Estate NR USD`
+temp_ftse_nareit <- data$`FTSE EPRA Nareit Global REITs NR USD`
+missing_series <- which(is.na(temp_ftse_nareit) == TRUE)
+temp_ftse_nareit[missing_series] <- temp_msci_re[missing_series]
+data[,which(grepl("nareit", tolower(colnames(data))) == TRUE)] <- temp_ftse_nareit
+rm(temp_msci_re, temp_ftse_nareit)
+
+# Replace missing capped ALSI values with full ALSI
+# To extend data series
+temp_all_share <- data$`FTSE/JSE All Share TR ZAR`
+temp_all_share_cap <- data$`FTSE/JSE All Share Capped TR ZAR`
+missing_series <- which(is.na(temp_all_share_cap) == TRUE)
+temp_all_share_cap[missing_series] <- temp_all_share[missing_series]
+data[,which(grepl("capped", tolower(colnames(data))) == TRUE)] <- temp_all_share_cap
+rm(temp_all_share, temp_all_share_cap)
+
+# Construct 'Styles' subset with MSCI style indices
+# Can be included in the 'Indices' object
+Styles <- cbind(
+  data$`MSCI World Growth NR USD`,
+  data$`MSCI World Quality NR USD`,
+  data$`MSCI World Value NR USD`
+)
+
+Styles <- apply(Styles, MARGIN = 2, function(Styles) FUN = as.numeric(Styles))
+Styles <- xts(Styles, order.by = date) / 100
+Styles <- na.exclude(Styles)
+colnames(Styles) <- gsub("\\.+", " ", colnames(Styles))  # Clean up column names
+
+# Construct main 'Indices' set
+# Generally use these but this process can be cleaned/optimized
+Indices <- cbind(
+  data$`FTSE/JSE ALB 1-3 Yr TR ZAR`,
+  data$`FTSE/JSE All Bond TR ZAR`,
+  data$`Secured Overnight Financing Rate(SOFR`,
+  data$`FTSE WGBI USD`,
+  data$`FTSE/JSE All Share Capped TR ZAR`,
+  data$`FTSE/JSE SA Listed Property Cap TR ZAR`,
+  data$`MSCI World NR USD`,
+  data$`FTSE EPRA Nareit Global REITs NR USD`,
+  data$`MSCI EM NR USD`
+)
+
+Indices <- apply(Indices, MARGIN = 2, function(Indices) FUN = as.numeric(Indices))
+Indices <- xts(Indices, order.by = date) / 100
+colnames(Indices) <- gsub("\\.+", " ", colnames(Indices))  # Clean up column names
+
+# Add additional asset classes
+Local_cash <- na.exclude(data$`STeFI Composite ZAR`) / 100
+ILB <- na.exclude(data$`Bloomberg Wld Govt Infl Lkd TR USD`) / 100
+Credit <- na.exclude(data$`ICE BofA Global Corporate TR USD`) / 100
+
+# Append to Indices set
+Indices <- cbind(Local_cash, Indices, Styles, ILB, Credit)
+colnames(Indices) <- gsub("\\.+", " ", colnames(Indices))
+colnames(Indices) <- gsub("^\\s+|\\s+$", "", colnames(Indices))  # Trim whitespace
+
+# Load fund data
+df <- data.frame(read_excel("C:/Users/WiehanDul/OneDrive - Amity Investment Solutions (Pty) Ltd/Desktop/Misc R Projects/Performance Reporting/Amity Performance Reporting Monthly.xlsx"))
+
+# Extract and transpose fund data after 'Unclassified' row
+funds <- t(df[(which(df[,1] == 'Unclassified') + 1):nrow(df),])
+colnames(funds) <- funds[1,]
+funds <- funds[2:nrow(funds),]
+
+# Convert to numeric and extract TER row
+funds <- apply(funds, MARGIN = 2, function(funds) FUN = as.numeric(funds))
+TER <- funds[1,]     # Save Total Expense Ratio
+funds <- funds[-1,]  # Remove TER row
+
+# Create date sequence for fund data
+date <- seq.Date(from = my(strsplit(as.character(df[8,3]), " ")[[1]][3]), 
+                 length.out = nrow(funds), by = 'months')
+
+# Convert funds to xts
+funds <- xts(funds, order.by = date)
+
+
+
+
+# HEDGE FUND RETURN DATA -----------------------------------------------------------------
+
+# Load hedge fund data from Excel and clean for analysis
+
+# Load required data from Excel
+hna_funds <- data.frame(
+  read_excel(
+    "C:/Users/WiehanDul/Amity Investment Solutions (Pty) Ltd/Amity - Documents/Investments/Managers/Scorecards/Hedge Funds/HNA_Excel_20250501.xlsx",
+    sheet = "Funds"
+  )
+)
+
+# Create a clean data frame with only required columns and proper names
+hna_funds <- data.frame(
+  as.numeric(hna_funds$Fund.ID),
+  hna_funds$Fund.Name,
+  hna_funds$Fund.Type,
+  hna_funds$Category
+)
+colnames(hna_funds) <- c("Fund.ID", "Fund.Name", "Fund.Type", "Category")
+
+# Load return data from Excel
+hna_returns <- data.frame(
+  read_excel(
+    "C:/Users/WiehanDul/Amity Investment Solutions (Pty) Ltd/Amity - Documents/Investments/Managers/Scorecards/Hedge Funds/HNA_Excel_20250501.xlsx",
+    sheet = "Returns"
+  )
+)
+
+# Create a date sequence of month-end dates adjusted to start-of-month
+all_dates <- seq(from = min(hna_returns$Date), to = max(hna_returns$Date), by = 'days')
+last_days <- endpoints(all_dates, on = "months")
+date <- all_dates[last_days] + days(1) - months(1)
+
+# Initialize empty xts object for returns
+returns <- xts(matrix(NA, nrow = length(date), ncol = length(unique(hna_returns$Fund.ID))), order.by = date)
+
+# Fill in returns per fund into the xts object
+for (i in seq_along(unique(hna_returns$Fund.ID))) {
+  fund_id <- unique(hna_returns$Fund.ID)[i]
+  if (any(hna_funds$Fund.ID == fund_id)) {
+    temp_returns <- hna_returns$Return[hna_returns$Fund.ID == fund_id]
+    temp_dates <- hna_returns$Date[hna_returns$Fund.ID == fund_id] + days(1) - months(1)
+    temp_xts <- xts(temp_returns, order.by = temp_dates)
+    returns[paste0(first(index(temp_xts)), "/", last(index(temp_xts))), i] <- temp_xts
+  }
+}
+
+# Assign column names based on fund names
+colnames(returns) <- hna_funds$Fund.Name[hna_funds$Fund.ID %in% unique(hna_returns$Fund.ID)]
+
+# Construct HNA indices composite
+HNA_comp <- na.exclude(cbind(
+  returns$`HedgeNews Africa Fixed Income Index - MEDIAN`,
+  returns$`HedgeNews Africa Market Neutral & Quantitative Strategies Index - MEDIAN`,
+  returns$`HedgeNews Africa Long/Short Equity Index - MEDIAN`,
+  returns$`HedgeNews Africa Multi-Strategy Index - MEDIAN`
+))
+
+# Remove HNA index series from the dataset
+index_cols <- grepl("^HedgeNews Africa", colnames(returns))
+return_set <- returns[, !index_cols]
+
+# Extract fund metadata for selected return set
+categories <- hna_funds$Category[hna_funds$Fund.Name %in% colnames(return_set)]
+type <- hna_funds$Fund.Type[hna_funds$Fund.Name %in% colnames(return_set)]
+
+# Remove funds with QIF, Qualified, or QI in name
+remove_unwanted_funds <- function(return_set, categories) {
+  keep <- !grepl("QIF|Qualified| QI ", colnames(return_set), ignore.case = TRUE)
+  list(return_set = return_set[, keep], categories = categories[keep])
+}
+result <- remove_unwanted_funds(return_set, categories)
+return_set <- result$return_set
+categories <- result$categories
+type <- hna_funds$Fund.Type[hna_funds$Fund.Name %in% colnames(return_set)]
+
+# Remove near-duplicate fund names
+remove_duplicates <- function(return_set, categories, threshold = 0.1) {
+  dist_matrix <- stringdistmatrix(colnames(return_set), colnames(return_set), method = "jw")
+  clusters <- cutree(hclust(as.dist(dist_matrix)), h = threshold)
+  keep <- !duplicated(clusters)
+  list(return_set = return_set[, keep], categories = categories[keep])
+}
+result <- remove_duplicates(return_set, categories)
+return_set <- result$return_set
+categories <- result$categories
+type <- hna_funds$Fund.Type[hna_funds$Fund.Name %in% colnames(return_set)]
+
+# Keep only RIF-related funds
+filter_rif_columns <- function(return_set, type) {
+  rif_type_cols <- which(type == "RIF")
+  rif_name_cols <- which(grepl("RIF|RIHF|Retail Hedge Fund", colnames(return_set), ignore.case = TRUE))
+  cols_to_keep <- unique(c(rif_type_cols, rif_name_cols))
+  return_set[, cols_to_keep]
+}
+return_set <- filter_rif_columns(return_set, type)
+categories <- hna_funds$Category[hna_funds$Fund.Name %in% colnames(return_set)]
+type <- hna_funds$Fund.Type[hna_funds$Fund.Name %in% colnames(return_set)]
+
+# Construct category-level composites using median or mean
+comp.construct <- function(returns, categories, type = "median") {
+  unique_categories <- unique(categories)
+  composites <- xts(matrix(NA, nrow = nrow(returns), ncol = length(unique_categories)), order.by = index(returns))
+  constituent_count <- xts(matrix(NA, nrow = nrow(returns), ncol = length(unique_categories)), order.by = index(returns))
+  for (k in seq_along(unique_categories)) {
+    subset <- returns[, categories == unique_categories[k], drop = FALSE]
+    composite <- if (type == "mean") rowMeans(subset, na.rm = TRUE) else apply(subset, 1, median, na.rm = TRUE)
+    composites[, k] <- composite
+    constituent_count[, k] <- rowSums(!is.na(subset))
+  }
+  colnames(composites) <- colnames(constituent_count) <- unique_categories
+  composites[composites == 0] <- NA
+  list(composites = composites, constituent_count = constituent_count)
+}
+
+# Create final composite set
+categories <- rep("Alternative", ncol(return_set))
+hf_comp <- comp.construct(return_set, categories, 'median')
+hf_comp_subset <- na.exclude(hf_comp$composites)
+
+
+
+
+# PERFORMANCE REPORTING  --------------------------------------------------------------------
+
+## EXAMPLE ##
+
+# Extract benchmark and target series
+# We require all these options be selected for portfolio comparisons
+ASISA <- data$`(ASISA) South African MA High Equity` / 100   # ASISA peer group benchmark
+CPI_target <- data$`CPI + 4%` / 100                          # Inflation + 5% target return
+horizon_years <- 5                                          # Investment horizon in years
+
+## We might not always construct a blend, sometimes we will just compare multiple funds
+# Construct blended portfolio:
+# 60/40 Equities / Bonds
+# Calculate the blended portfolio returns using two funds
+blend <- Return.portfolio(
+  
+  # INPUT DATA: Combine return series from two funds
+  # - You can replace these with other funds or assets as needed
+  # - Ensure returns are in percentage/decimal format
+  # - Need to be able to include as many assets as desired
+  na.exclude(cbind(
+    funds$`Satrix Top 40 Index B2`,                    # Fund 1: Equity index (Top 40)
+    funds$`1nvest ALBI Bond Index Tracker B1`          # Fund 2: Bond index (ALBI)
+  )) / 100,                                             # Convert from percent to decimal
+  
+  # PORTFOLIO WEIGHTS: Adjust these to change asset allocation
+  # - For example: c(0.60, 0.40) for a 70/30 equity-bond mix
+  # - Must sum to 1
+  # - If these don't sum to 1 the function assumes 0 weights, this cannot happen, an error massage will be required 
+  # prompting the user to check the weights
+  weights = c(0.60, 0.40),
+  
+  # REBALANCING FREQUENCY: Choose how often the portfolio is rebalanced to target weights
+  # Options include:
+  #   "years"    – rebalance annually
+  #   "quarters" – rebalance quarterly
+  #   "months"   – rebalance monthly
+  #   "none"     – no rebalancing (buy-and-hold)
+  # So the user must be able to choose the rebalancing strategy here
+  rebalance_on = "years"
+)
+
+
+# Construct return comparison xts object
+returns_xts <- na.exclude(cbind(
+  blend,
+  funds$`Allan Gray Balanced A`/100,
+  ASISA,
+  CPI_target
+))
+
+# Rename columns for clarity in plots or tables
+# This can be automated
+colnames(returns_xts) <- c(
+  "60/40 Portfolio",
+  "Allan Gray Balanced A",
+  "(ASISA) South African MA High Equity",
+  "CPI + 4%"
+)
+
+
+# Performance Appraisal Functions
+# These are the main functions/plots that we report but more will be added over time
+performance_appraisal <- function(returns_xts, 
+                                  horizon_years = 3, 
+                                  n_sim = 100000,
+                                  ruin_probabilities = TRUE) {
+  
+  # Data Preparation
+  dates <- time(returns_xts)
+  returns_df <- data.frame(
+    Date = dates,
+    coredata(returns_xts)
+  )
+  
+  # Define a color palette for all series
+  color_palette <- colorRampPalette(c("blue", "red", "orange", "black"))(ncol(returns_xts))
+  
+  # Rename columns based on 'returns_xts' column names
+  colnames(returns_df) <- c("Date", colnames(returns_xts))
+  
+  # Cumulative Returns Plot
+  cumulative_returns <- cbind(dates, cumprod(1 + returns_df[, -1]) - 1)
+  cumulative_returns <- as.data.frame(cumulative_returns)
+  colnames(cumulative_returns) <- c("Date", colnames(returns_xts))
+  
+  # Melt data for plotting
+  cumulative_data <- melt(cumulative_returns, id.vars = "Date")
+  colnames(cumulative_data) <- c("Date", "Series", "Cumulative_Return")
+  
+  # Cumulative Returns Plot
+  cumRetPlot <- ggplot(cumulative_data, aes(x = Date, y = Cumulative_Return * 100, color = Series)) +
+    geom_line(size = 1) +
+    scale_color_manual(values = color_palette) +
+    labs(title = "Cumulative Returns",
+         x = "",
+         y = "Cumulative Return (%)") +
+    theme_classic() +
+    theme(
+      plot.title = element_text(size = 22, hjust = 0, margin = ggplot2::margin(b = 20)),
+      plot.margin = ggplot2::margin(20, 20, 20, 20),
+      axis.title.x = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),
+      axis.title.y = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),
+      axis.text.x = element_text(size = 20, margin = ggplot2::margin(t = 10), angle = 45, hjust = 1),
+      axis.text.y = element_text(size = 20, margin = ggplot2::margin(r = 10)),
+      legend.position = "right",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 18),
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank()
+    )
+  
+  # Monthly Return Barplot
+  colnames(returns_df) <- c("Date", colnames(returns_xts))
+  
+  # Group by Year and calculate yearly returns
+  yearly_returns <- returns_df %>%
+    mutate(Year = as.integer(year(Date))) %>%  # Ensure Year is an integer
+    group_by(Year) %>%
+    summarize(across(-Date, ~ prod(1 + .x) - 1))  # Exclude the 'Date' column
+  
+  
+  # Melt yearly returns for plotting
+  yearly_data <- melt(yearly_returns, id.vars = "Year")
+  colnames(yearly_data) <- c("Year", "Series", "Yearly_Return")
+  yearly_data$Year <- as.integer(yearly_data$Year)  # Ensure Year is treated as an integer
+  
+  
+  # Annual Returns Bar Plot
+  # Annual Returns Bar Plot
+  yearly_ret_plot <- ggplot(yearly_data, aes(x = factor(Year), y = Yearly_Return * 100, fill = Series)) +  # Use factor for discrete years
+    geom_hline(yintercept = 0, linetype = 'dashed') +
+    geom_bar(stat = "identity", position = position_dodge(width = 0.5), width = 0.5) +
+    scale_fill_manual(values = color_palette) +
+    labs(title = "Annual Returns",
+         y = "Annual Return (%)",
+         x = "Year") +
+    theme_classic() +
+    theme(
+      plot.title = element_text(size = 22, hjust = 0),
+      plot.margin = ggplot2::margin(20, 20, 20, 20),
+      axis.title.x = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),
+      axis.title.y = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),
+      axis.text.x = element_text(size = 18, angle = 45, hjust = 1),
+      axis.text.y = element_text(size = 18),
+      legend.position = "right",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 16),
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank()
+    )
+  
+  
+  # GBM Risk and Probability Distribution Plot
+  gbm_simulated_risk <- function(returns, horizon, n_sim) {
+    n_cols <- ncol(returns)
+    dd_risk <- matrix(NA, ncol = n_cols, nrow = n_sim)
+    
+    for (i in 1:n_cols) {
+      dd_risk[, i] <- rmaxdd(n_sim, mean = mean(returns[, i]) * 100, sd = sd(returns[, i]) * 100, horizon)
+    }
+    
+    colnames(dd_risk) <- colnames(returns)
+    return(data.frame(dd_risk))
+  }
+  
+  # Set the horizon in months
+  horizon_months <- horizon_years * 12
+  
+  # # Remove all series with "CPI" in their column names from returns_xts
+  returns_sim <- returns_xts[, !grepl("CPI", colnames(returns_xts))]  # Keep as xts
+  
+  # Run the gbm_simulated_risk function to simulate drawdowns
+  dd_simulated <- gbm_simulated_risk(returns_sim, horizon = horizon_months, n_sim = n_sim)
+  colnames(dd_simulated) <- gsub("\\.", " ", colnames(dd_simulated))
+  
+  # Calculate max drawdowns for each portfolio
+  max_dd <- sapply(colnames(returns_sim), function(col) {
+    maxDrawdown(returns_sim[, col]) * 100
+  })
+  
+  # Create the df_dd data frame with correct group levels
+  df_dd <- data.frame(value = unlist(dd_simulated),
+                      group = factor(rep(colnames(returns_xts)[!grepl("CPI", colnames(returns_xts))], each = n_sim), 
+                                     levels = colnames(returns_xts)[!grepl("CPI", colnames(returns_xts))]))  # Match order to returns_sim
+  
+  # Create the base plot for drawdowns with consistent color mapping
+  dd_prob_plot <- ggplot(df_dd, aes(x = value, fill = group)) +  
+    coord_cartesian(xlim = c(0, max(df_dd$value) * 0.5)) +
+    geom_density(alpha = 0.5, position = "identity", aes(y = after_stat(density))) + 
+    scale_fill_manual(values = color_palette, name = "Portfolio") +  # Set colors once
+    # labs(title = paste0("Max Drawdown Probability Density \n", horizon_years, " Year Horizon"),
+    labs(title = paste0("Max Drawdown Probability Density"),
+         x = "Max Drawdown (%)", y = "Density") +
+    theme_classic() +
+    theme(
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank(),
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 20),
+      axis.text.y = element_text(size = 20),
+      axis.title.x = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),
+      axis.title.y = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),
+      legend.title = element_text(size = 22),
+      legend.text = element_text(size = 18),
+      plot.title = element_text(size = 22, hjust = 0),
+      plot.margin = ggplot2::margin(20, 20, 20, 20)
+    )
+  
+  # Ensure max drawdown lines match colors
+  for (i in seq_along(max_dd)) {
+    dd_prob_plot <- dd_prob_plot +
+      geom_vline(xintercept = max_dd[i], linetype = "dashed", size = 1.1, color = color_palette[i])
+  }
+  
+  
+  ### RISK PROBABILITY ANALYSIS
+  
+  # Calculate quantiles for the first column
+  range <- seq(from = 0, to = 100, by = 5)
+  
+  # Create an empty list to store the results for each column
+  dd_prob_results <- list()
+  
+  # Iterate over each column
+  for (i in 1:ncol(returns_sim)) {
+    # Initialize a vector to store frequencies, medians, and probabilities
+    frequencies <- numeric(length(range)-1)
+    medians <- numeric(length(range)-1)
+    probabilities <- numeric(length(range)-1)
+    
+    # Calculate frequencies, medians, and probabilities within each quantile range
+    for (j in 1:(length(range)-1)) {
+      # Filter values within the quantile range
+      values_within_range <- dd_simulated[, i][dd_simulated[, i] > range[j] & dd_simulated[, i] <= range[j+1]]
+      
+      # Calculate median within the quantile range
+      medians[j] <- median(values_within_range)
+      
+      # Calculate frequency within each quantile range
+      frequencies[j] <- length(values_within_range)
+    }
+    
+    # Calculate probabilities
+    sum_freq <- sum(frequencies)
+    probabilities <- frequencies / sum_freq
+    probabilities <- round(probabilities*100,4)
+    
+    # Store results
+    col_name <- colnames(dd_simulated)[i]  # Get column name
+    dd_prob_results[[col_name]] <- data.frame(maxDD_range = paste0(format(range[-length(range)], scientific = FALSE), " - ", format(range[-1], scientific = FALSE)),
+                                              frequency = frequencies,
+                                              median = medians,
+                                              probability = probabilities)
+  }
+  
+  
+  rm(returns_sim)
+  
+  ### HISTORICAL DRAWDOWNS ###
+  
+  
+  # Data Preparation
+  drawdowns_xts <- drawdowns(as.timeSeries(returns_xts))
+  
+  # # Remove all series with "CPI" in their column names from returns_xts
+  drawdowns_xts <- drawdowns_xts[, !grepl("CPI", colnames(returns_xts))]  # Keep as xts
+  
+  # Convert xts object to data frame and prepare for plotting
+  drawdowns_df <- data.frame(Date = index(drawdowns_xts), coredata(drawdowns_xts))
+  # Remove points (.) between words in column names
+  # colnames(drawdowns_df) <- gsub("\\.", " ", colnames(drawdowns_df))
+  colnames(drawdowns_df) <- c("Date", colnames(returns_xts)[!grepl("CPI", colnames(returns_xts))])
+  drawdowns_long <- melt(drawdowns_df, id.vars = "Date", variable.name = "Series", value.name = "Drawdown")
+  
+  # Extract the correct dates from the xts object
+  correct_dates <- as.Date(time(drawdowns_xts))
+  
+  # Replace the Date column in drawdowns_long with the correct dates
+  drawdowns_long$Date <- correct_dates
+  
+  # Plotting with yearly x-axis
+  drawdownPlot <- ggplot(drawdowns_long, aes(x = Date, y = Drawdown*100, color = Series)) +
+    geom_line(size = 1) +
+    labs(title = "Historical Drawdowns",
+         x = "",
+         y = "Max Drawdown (%)") +
+    scale_color_manual(values = color_palette) +
+    scale_x_date(date_labels = "%Y", date_breaks = "1 year") +  # Show only years on the x-axis
+    theme_classic() +
+    theme(
+      plot.title = element_text(size = 22, hjust = 0, margin = ggplot2::margin(b = 20)),
+      plot.margin = ggplot2::margin(20, 20, 20, 20),
+      axis.title.x = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),
+      axis.title.y = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),
+      axis.text.x = element_text(size = 20, margin = ggplot2::margin(t = 10), angle = 45, hjust = 1),
+      axis.text.y = element_text(size = 20, margin = ggplot2::margin(r = 10)),
+      legend.position = "right",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 18),
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank()
+    )
+  
+  
+  
+  rm(drawdowns_xts)
+  
+  # # Remove all series with "CPI" in their column names from returns_xts
+  returns_rolled <- returns_xts[, !grepl("CPI", colnames(returns_xts))]  # Keep as xts
+  
+  # Calculate 12-month rolling returns
+  rolling_returns <- matrix(nrow = nrow(returns_rolled)-11, ncol = ncol(returns_rolled))
+  rolling_returns <- xts(rolling_returns, order.by = returns_df$Date[12:nrow(returns_df)])
+  
+  
+  # Ensure max drawdown lines match colors
+  for (i in 1:ncol(returns_rolled)) {
+    rolling_returns[,i] <- na.exclude(rollapply(returns_rolled[,i], 12, FUN = function(x) Return.cumulative(x), align = 'right', fill = NA))
+  }
+  
+  names(rolling_returns) <- colnames(returns_xts)[!grepl("CPI", colnames(returns_xts))]
+  
+  rolling_returns <- data.frame(Date = index(rolling_returns), coredata(rolling_returns))
+  colnames(rolling_returns) <- c("Date", colnames(returns_xts)[!grepl("CPI", colnames(returns_xts))])
+  
+  
+  # Melt data
+  data <- reshape2::melt(rolling_returns, id.vars = "Date")
+  colnames(data) <- c("Date", "Series", "Rolling_Return")
+  data <- na.exclude(data)
+  
+  # Separate Suggested data
+  portfolio_data <- data[data$Series == colnames(rolling_returns[1]), ]
+  other_data <- data[data$Series != colnames(rolling_returns[1]), ]
+  
+  # Plotting
+  rollingRetPlot1 <- ggplot() +
+    geom_line(data = other_data, aes(x = Date, y = Rolling_Return * 100, color = Series), size = 1) +
+    geom_line(data = portfolio_data, aes(x = Date, y = Rolling_Return * 100, color = Series), size = 1) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "black", size = 1) +  # Add dashed horizontal line at y = 0
+    labs(title = paste0(1, sep = " ", "Year Rolling Returns"),
+         x = "",
+         y = "Cumulative Return (%)") +
+    scale_color_manual(values = color_palette) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(size = 22, hjust = 0, margin = ggplot2::margin(b = 20)),  # Add padding below the title
+      plot.margin = ggplot2::margin(20, 20, 20, 20),  # Add padding around the plot
+      axis.title.x = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),  # Increased padding on all sides
+      axis.title.y = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),  # Increased padding on all sides
+      axis.text.x = element_text(size = 20, margin = ggplot2::margin(t = 10), angle = 45, hjust = 1),  # Add padding to x-axis text
+      axis.text.y = element_text(size = 20, margin = ggplot2::margin(r = 10)),  # Add padding to y-axis text
+      legend.position = "right",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 18),
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank()
+    )
+  
+  rm(rolling_returns)
+  
+  
+  
+  
+  # Calculate 12-month rolling returns
+  rolling_returns <- matrix(nrow = nrow(returns_rolled)-(horizon_years*12)+1, ncol = ncol(returns_rolled))
+  rolling_returns <- xts(rolling_returns, order.by = returns_df$Date[(horizon_years*12):nrow(returns_df)])
+  
+  
+  # Ensure max drawdown lines match colors
+  for (i in 1:ncol(returns_rolled)) {
+    rolling_returns[,i] <- na.exclude(rollapply(returns_rolled[,i], (horizon_years*12), FUN = function(x) Return.annualized(x), align = 'right', fill = NA))
+  }
+  
+  names(rolling_returns) <- colnames(returns_rolled)
+  
+  rolling_returns <- data.frame(Date = index(rolling_returns), coredata(rolling_returns))
+  colnames(rolling_returns) <- c("Date", colnames(returns_xts)[!grepl("CPI", colnames(returns_xts))])
+  
+  
+  # Melt data
+  data <- reshape2::melt(rolling_returns, id.vars = "Date")
+  colnames(data) <- c("Date", "Series", "Rolling_Return")
+  data <- na.exclude(data)
+  
+  # Separate Suggested data
+  portfolio_data <- data[data$Series == colnames(rolling_returns[1]), ]
+  other_data <- data[data$Series != colnames(rolling_returns[1]), ]
+  
+  # Plotting
+  rollingRetPlot2 <- ggplot() +
+    geom_line(data = other_data, aes(x = Date, y = Rolling_Return * 100, color = Series), size = 1) +
+    geom_line(data = portfolio_data, aes(x = Date, y = Rolling_Return * 100, color = Series), size = 1) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "black", size = 1) +  # Add dashed horizontal line at y = 0
+    labs(title = paste0(horizon_years, sep = " ", "Year Rolling Returns"),
+         x = "",
+         y = "Annualised Return (%)") +
+    scale_color_manual(values = color_palette) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(size = 22, hjust = 0, margin = ggplot2::margin(b = 20)),  # Add padding below the title
+      plot.margin = ggplot2::margin(20, 20, 20, 20),  # Add padding around the plot
+      axis.title.x = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),  # Increased padding on all sides
+      axis.title.y = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),  # Increased padding on all sides
+      axis.text.x = element_text(size = 20, margin = ggplot2::margin(t = 10), angle = 45, hjust = 1),  # Add padding to x-axis text
+      axis.text.y = element_text(size = 20, margin = ggplot2::margin(r = 10)),  # Add padding to y-axis text
+      legend.position = "right",
+      legend.title = element_blank(),
+      legend.text = element_text(size = 18),
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank()
+    )
+  
+  rm(rolling_returns)
+  
+  
+  
+  
+  
+  ### QUALITY CONTROL ###
+  
+  
+  library(SharpeR)
+  
+  returns <- returns_xts[,1]
+  rf <- CPI[time(returns)]
+  
+  # Set the size of the walk-forward window and confidence level
+  window_size <- 12
+  
+  n <- length(returns)
+  sr <- rep(NA, n)
+  ci_lower_68 <- rep(NA, n)
+  ci_upper_68 <- rep(NA, n)
+  ci_lower_95 <- rep(NA, n)
+  ci_upper_95 <- rep(NA, n)
+  
+  # Calculate Sharpe Ratio and confidence intervals
+  for (i in window_size:n) {
+    current_returns <- na.exclude(returns[1:i])
+    sharpe <- as.sr(x = current_returns, c0 = mean(rf))
+    sr[i] <- sharpe$sr
+    
+    ci_lower_68[i] <- confint(sharpe, level = 0.68)[,1]
+    ci_upper_68[i] <- confint(sharpe, level = 0.68)[,2]
+    
+    ci_lower_95[i] <- confint(sharpe, level = 0.95)[,1]
+    ci_upper_95[i] <- confint(sharpe, level = 0.95)[,2]
+  }
+  
+  # Prepare dates
+  dates <- time(returns)
+  
+  # Create a data frame to use with ggplot2
+  df <- data.frame(
+    Date = dates,
+    SR = sr,
+    CI_lower_68 = ci_lower_68,
+    CI_upper_68 = ci_upper_68,
+    CI_lower_95 = ci_lower_95,
+    CI_upper_95 = ci_upper_95
+  )
+  
+  
+  
+  # Plotting with ggplot2
+  srPlot1 <- ggplot(df, aes(x = Date)) +
+    geom_hline(yintercept = 0, linetype = "dashed")+
+    geom_line(aes(y = SR), color = "black", size = 1) +
+    geom_ribbon(aes(ymin = CI_lower_95, ymax = CI_upper_95), fill = "red", alpha = 0.2) +
+    geom_ribbon(aes(ymin = CI_lower_68, ymax = CI_upper_68), fill = "orange", alpha = 0.2) +
+    labs(
+      title = paste(names(returns)),
+      x = "",
+      y = "Sharpe Ratio (Rf = CPI)"
+    ) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(size = 22, hjust = 0, margin = ggplot2::margin(b = 20)),
+      axis.text.x = element_text(size = 18, angle = 45, hjust = 1),  # Angle x-axis labels at 45 degrees
+      axis.text.y = element_text(size = 18),
+      plot.margin = ggplot2::margin(20, 20, 20, 20),  # Add padding around the plot
+      axis.title.x = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),  # Increased padding on all sides
+      axis.title.y = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)), 
+      legend.position = "none",  # No legend for this plot
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank()
+    )
+  
+  
+  
+  # Set the size of the rolling window (2 years = 24 months)
+  window_size <- 12*horizon_years
+  
+  # Initialize vectors to store the results
+  n <- length(returns)
+  sr <- rep(NA, n)
+  ci_lower_68 <- rep(NA, n)
+  ci_upper_68 <- rep(NA, n)
+  ci_lower_95 <- rep(NA, n)
+  ci_upper_95 <- rep(NA, n)
+  
+  # Calculate Sharpe Ratio and confidence intervals for each rolling window
+  for (i in window_size:n) {
+    current_returns <- na.exclude(returns[(i - window_size + 1):i])
+    sharpe <- as.sr(x = current_returns, c0 = mean(rf[(i - window_size + 1):i]))
+    sr[i] <- sharpe$sr
+    
+    ci_lower_68[i] <- confint(sharpe, level = 0.68)[,1]
+    ci_upper_68[i] <- confint(sharpe, level = 0.68)[,2]
+    
+    ci_lower_95[i] <- confint(sharpe, level = 0.95)[,1]
+    ci_upper_95[i] <- confint(sharpe, level = 0.95)[,2]
+  }
+  
+  # Create a data frame to use with ggplot2
+  df <- data.frame(
+    Date = dates,
+    SR = sr,
+    CI_lower_68 = ci_lower_68,
+    CI_upper_68 = ci_upper_68,
+    CI_lower_95 = ci_lower_95,
+    CI_upper_95 = ci_upper_95
+  )
+  
+  # Remove initial NA values
+  df <- df[complete.cases(df), ]
+  
+  # Prepare dates
+  dates <- time(returns)
+  
+  # Create a data frame to use with ggplot2
+  df <- data.frame(
+    Date = dates,
+    SR = sr,
+    CI_lower_68 = ci_lower_68,
+    CI_upper_68 = ci_upper_68,
+    CI_lower_95 = ci_lower_95,
+    CI_upper_95 = ci_upper_95
+  )
+  
+  # Plotting with ggplot2
+  srPlot2 <- ggplot(df, aes(x = Date)) +
+    geom_hline(yintercept = 0, linetype = "dashed")+
+    geom_line(aes(y = SR), color = "black", size = 1) +
+    geom_ribbon(aes(ymin = CI_lower_95, ymax = CI_upper_95), fill = "red", alpha = 0.2) +
+    geom_ribbon(aes(ymin = CI_lower_68, ymax = CI_upper_68), fill = "orange", alpha = 0.2) +
+    labs(
+      title = paste(names(returns)),
+      x = "",
+      y = "Sharpe Ratio (Rf = CPI)"
+    ) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(size = 22, hjust = 0, margin = ggplot2::margin(b = 20)),
+      axis.text.x = element_text(size = 18, angle = 45, hjust = 1),  # Angle x-axis labels at 45 degrees
+      axis.text.y = element_text(size = 18),
+      plot.margin = ggplot2::margin(20, 20, 20, 20),  # Add padding around the plot
+      axis.title.x = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),  # Increased padding on all sides
+      axis.title.y = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)), 
+      legend.position = "none",  # No legend for this plot
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank()
+    )
+  
+  
+  returns <- returns_xts[,2]
+  rf <- CPI[time(returns)]
+  
+  # Set the size of the walk-forward window and confidence level
+  window_size <- 12
+  
+  n <- length(returns)
+  sr <- rep(NA, n)
+  ci_lower_68 <- rep(NA, n)
+  ci_upper_68 <- rep(NA, n)
+  ci_lower_95 <- rep(NA, n)
+  ci_upper_95 <- rep(NA, n)
+  
+  # Calculate Sharpe Ratio and confidence intervals
+  for (i in window_size:n) {
+    current_returns <- na.exclude(returns[1:i])
+    sharpe <- as.sr(x = current_returns, c0 = mean(rf))
+    sr[i] <- sharpe$sr
+    
+    ci_lower_68[i] <- confint(sharpe, level = 0.68)[,1]
+    ci_upper_68[i] <- confint(sharpe, level = 0.68)[,2]
+    
+    ci_lower_95[i] <- confint(sharpe, level = 0.95)[,1]
+    ci_upper_95[i] <- confint(sharpe, level = 0.95)[,2]
+  }
+  
+  # Prepare dates
+  dates <- time(returns)
+  
+  # Create a data frame to use with ggplot2
+  df <- data.frame(
+    Date = dates,
+    SR = sr,
+    CI_lower_68 = ci_lower_68,
+    CI_upper_68 = ci_upper_68,
+    CI_lower_95 = ci_lower_95,
+    CI_upper_95 = ci_upper_95
+  )
+  
+  
+  
+  # Plotting with ggplot2
+  srPlot3 <- ggplot(df, aes(x = Date)) +
+    geom_hline(yintercept = 0, linetype = "dashed")+
+    geom_line(aes(y = SR), color = "black", size = 1) +
+    geom_ribbon(aes(ymin = CI_lower_95, ymax = CI_upper_95), fill = "red", alpha = 0.2) +
+    geom_ribbon(aes(ymin = CI_lower_68, ymax = CI_upper_68), fill = "orange", alpha = 0.2) +
+    labs(
+      title = paste(names(returns)),
+      x = "",
+      y = "Sharpe Ratio (Rf = CPI)"
+    ) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(size = 22, hjust = 0, margin = ggplot2::margin(b = 20)),
+      axis.text.x = element_text(size = 18, angle = 45, hjust = 1),  # Angle x-axis labels at 45 degrees
+      axis.text.y = element_text(size = 18),
+      plot.margin = ggplot2::margin(20, 20, 20, 20),  # Add padding around the plot
+      axis.title.x = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),  # Increased padding on all sides
+      axis.title.y = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)), 
+      legend.position = "none",  # No legend for this plot
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank()
+    )
+  
+  
+  
+  # Set the size of the rolling window (2 years = 24 months)
+  window_size <- 12*horizon_years
+  
+  # Initialize vectors to store the results
+  n <- length(returns)
+  sr <- rep(NA, n)
+  ci_lower_68 <- rep(NA, n)
+  ci_upper_68 <- rep(NA, n)
+  ci_lower_95 <- rep(NA, n)
+  ci_upper_95 <- rep(NA, n)
+  
+  # Calculate Sharpe Ratio and confidence intervals for each rolling window
+  for (i in window_size:n) {
+    current_returns <- na.exclude(returns[(i - window_size + 1):i])
+    sharpe <- as.sr(x = current_returns, c0 = mean(rf[(i - window_size + 1):i]))
+    sr[i] <- sharpe$sr
+    
+    ci_lower_68[i] <- confint(sharpe, level = 0.68)[,1]
+    ci_upper_68[i] <- confint(sharpe, level = 0.68)[,2]
+    
+    ci_lower_95[i] <- confint(sharpe, level = 0.95)[,1]
+    ci_upper_95[i] <- confint(sharpe, level = 0.95)[,2]
+  }
+  
+  # Create a data frame to use with ggplot2
+  df <- data.frame(
+    Date = dates,
+    SR = sr,
+    CI_lower_68 = ci_lower_68,
+    CI_upper_68 = ci_upper_68,
+    CI_lower_95 = ci_lower_95,
+    CI_upper_95 = ci_upper_95
+  )
+  
+  # Remove initial NA values
+  df <- df[complete.cases(df), ]
+  
+  # Prepare dates
+  dates <- time(returns)
+  
+  # Create a data frame to use with ggplot2
+  df <- data.frame(
+    Date = dates,
+    SR = sr,
+    CI_lower_68 = ci_lower_68,
+    CI_upper_68 = ci_upper_68,
+    CI_lower_95 = ci_lower_95,
+    CI_upper_95 = ci_upper_95
+  )
+  
+  # Plotting with ggplot2
+  srPlot4 <- ggplot(df, aes(x = Date)) +
+    geom_hline(yintercept = 0, linetype = "dashed")+
+    geom_line(aes(y = SR), color = "black", size = 1) +
+    geom_ribbon(aes(ymin = CI_lower_95, ymax = CI_upper_95), fill = "red", alpha = 0.2) +
+    geom_ribbon(aes(ymin = CI_lower_68, ymax = CI_upper_68), fill = "orange", alpha = 0.2) +
+    labs(
+      title = paste(names(returns)),
+      x = "",
+      y = "Sharpe Ratio (Rf = CPI)"
+    ) +
+    theme_classic() +
+    theme(
+      plot.title = element_text(size = 22, hjust = 0, margin = ggplot2::margin(b = 20)),
+      axis.text.x = element_text(size = 18, angle = 45, hjust = 1),  # Angle x-axis labels at 45 degrees
+      axis.text.y = element_text(size = 18),
+      plot.margin = ggplot2::margin(20, 20, 20, 20),  # Add padding around the plot
+      axis.title.x = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)),  # Increased padding on all sides
+      axis.title.y = element_text(size = 22, margin = ggplot2::margin(t = 20, r = 20, b = 20, l = 20)), 
+      legend.position = "none",  # No legend for this plot
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank()
+    )
+  
+  
+  ### SIMULATED RUIN PROBABILITIES ###
+  
+  if(ruin_probabilities == TRUE){
+    
+    simulate_withdrawal <- function(returns, n_months_ahead = 35 * 12, escelation_rate = 0.05, principal = 100000, n_sim = 10000, seq_withdrawal_perc = c(0.04, 0.05, 0.06, 0.07, 0.08)) {
+      # Load necessary libraries
+      library(doParallel)
+      library(foreach)
+      library(xts)
+      
+      # Set up parallel backend
+      numCores <- detectCores() - 1
+      cl <- makeCluster(numCores)
+      registerDoParallel(cl)
+      
+      # Initialize target return and volatility
+      ret_target <- (1 + Return.annualized(returns))^(1/12) - 1
+      vol_target <- sd(returns)
+      
+      # Simulate return series and store them in a matrix
+      sim_out <- replicate(n_sim, rnorm(n_months_ahead, mean = ret_target, sd = vol_target))
+      colnames(sim_out) <- paste0("sim_", 1:n_sim)
+      sim_out <- as.xts(sim_out, order.by = seq(as.Date(Sys.Date()), by = "months", length.out = nrow(sim_out)))
+      
+      # Sequence of months for which to calculate probabilities
+      seq_months <- seq(from = 12, to = n_months_ahead, by = 12)
+      
+      # Initialize matrices to store results
+      ruin_mat <- matrix(0, nrow = length(seq_withdrawal_perc), ncol = length(seq_months))
+      withdrawal_mat <- matrix(0, nrow = length(seq_withdrawal_perc), ncol = length(seq_months))
+      
+      # Parallelized loop for each withdrawal percentage
+      results <- foreach(p = 1:length(seq_withdrawal_perc), .packages = c("xts")) %dopar% {
+        start_withdrawal_perc <- seq_withdrawal_perc[p]
+        
+        # Initialize matrices for storing month-end balances and withdrawal percentages
+        month_end_bal <- matrix(0, nrow = nrow(sim_out), ncol = ncol(sim_out))
+        withdrawal_perc <- matrix(0, nrow = nrow(sim_out), ncol = ncol(sim_out))
+        
+        # Simulate month-end balances and withdrawals for each simulation
+        for (l in 1:ncol(sim_out)) {
+          month_start <- numeric(nrow(sim_out))
+          withdrawal <- numeric(nrow(sim_out))
+          month_end <- numeric(nrow(sim_out))
+          final_withdrawal_perc <- numeric(nrow(sim_out))
+          
+          for (i in 1:nrow(sim_out)) {
+            if (i == 1) {
+              # Initialize the first month's balance and withdrawal
+              month_start[i] <- principal
+              withdrawal[i] <- ((month_start[i] * start_withdrawal_perc) / 12)
+              final_withdrawal_perc[i] <- withdrawal[i] / month_start[i]
+            } else {
+              # For subsequent months, start with the end balance of the previous month
+              month_start[i] <- month_end[i - 1]
+            }
+            
+            # Handle withdrawal adjustment every 12 months based on CPI
+            if (i > 12 && i %% 12 == 1) {
+              withdrawal[i] <- withdrawal[i - 12] * (1 + escelation_rate)
+            } else if (i > 1) {
+              withdrawal[i] <- withdrawal[i - 1]  # Carry forward previous month's withdrawal
+            }
+            
+            # Calculate the withdrawal percentage
+            final_withdrawal_perc[i] <- withdrawal[i] / month_start[i]
+            
+            # Update month-end balance after return and withdrawal
+            month_end[i] <- (month_start[i] * (1 + sim_out[i, l])) - withdrawal[i]
+            
+            # Check if balance goes negative (ruin condition)
+            if (month_end[i] < 0) {
+              month_end[i] <- 0  # Set balance to zero if it goes negative to simulate ruin
+              break  # Stop simulation for this path once ruin occurs
+            }
+          }
+          
+          # Store results
+          month_end_bal[, l] <- month_end
+          withdrawal_perc[, l] <- final_withdrawal_perc
+        }
+        
+        # Calculate ruin probabilities and withdrawal success rates
+        consistency_row <- numeric(length(seq_months))
+        withdrawal_row <- numeric(length(seq_months))
+        
+        for (j in 1:length(seq_months)) {
+          temp_bal <- month_end_bal[seq_months[j], ]
+          
+          # Calculate ruin probability (percentage of simulations that went to zero)
+          consistency_row[j] <- (length(which(temp_bal == 0)) / length(temp_bal)) * 100
+          
+          temp_withdrawal <- withdrawal_perc[seq_months[j], ]
+          if (length(which(temp_withdrawal < 0)) == 0) {
+            withdrawal_row[j] <- (length(which(temp_withdrawal >= (17.5 / 12) / 100)) / length(temp_withdrawal)) * 100
+          } else {
+            temp_withdrawal[which(temp_withdrawal < 0)] <- (17.5 / 12) / 100
+            withdrawal_row[j] <- (length(which(temp_withdrawal >= (17.5 / 12) / 100)) / length(temp_withdrawal)) * 100
+          }
+        }
+        
+        list(consistency_row = consistency_row, withdrawal_row = withdrawal_row)
+      }
+      
+      # Extract results into matrices
+      for (p in 1:length(seq_withdrawal_perc)) {
+        ruin_mat[p, ] <- results[[p]]$consistency_row
+        withdrawal_mat[p, ] <- results[[p]]$withdrawal_row
+      }
+      
+      # Stop the parallel backend
+      stopCluster(cl)
+      
+      # Return the results
+      list(ruin_mat = ruin_mat, withdrawal_mat = withdrawal_mat)
+    }
+    
+    
+    # First Simulation
+    result <- simulate_withdrawal(
+      returns_xts[,1],
+      n_months_ahead = 35 * 12,
+      principal = 100000,
+      n_sim = 10000,
+      seq_withdrawal_perc = c(0.04, 0.05, 0.06, 0.07, 0.08)
+    )
+    
+    # Extract results
+    ruin_matrix <- result$ruin_mat
+    withdrawal_matrix <- result$withdrawal_mat
+    n_months_ahead <- 35 * 12
+    
+    years <- seq(from = 1, to = (n_months_ahead / 12), by = 1)
+    df <- cbind(years, t(ruin_matrix))
+    df <- data.frame(df)
+    colnames(df) <- c(
+      "Years",
+      "4(%) Initial Withdrawal Rate",
+      "5(%) Initial Withdrawal Rate",
+      "6(%) Initial Withdrawal Rate",
+      "7(%) Initial Withdrawal Rate",
+      "8(%) Initial Withdrawal Rate"
+    )
+    
+    perc_4 <- df$`4(%) Initial Withdrawal Rate`
+    perc_5 <- df$`5(%) Initial Withdrawal Rate`
+    perc_6 <- df$`6(%) Initial Withdrawal Rate`
+    perc_7 <- df$`7(%) Initial Withdrawal Rate`
+    perc_8 <- df$`8(%) Initial Withdrawal Rate`
+    
+    final_values <- data.frame(
+      years = max(df$Years),
+      perc_4 = perc_4[max(df$Years)],
+      perc_5 = perc_5[max(df$Years)],
+      perc_6 = perc_6[max(df$Years)],
+      perc_7 = perc_7[max(df$Years)],
+      perc_8 = perc_8[max(df$Years)]
+    )
+    
+    ruin_plot_1 <- ggplot() +
+      ylim(0, 100) +
+      geom_line(data = df, aes(x = years, y = perc_4, colour = "4(%) Initial Withdrawal Rate"), linewidth = 0.8) +
+      geom_line(data = df, aes(x = years, y = perc_5, colour = "5(%) Initial Withdrawal Rate"), linewidth = 0.8) +
+      geom_line(data = df, aes(x = years, y = perc_6, colour = "6(%) Initial Withdrawal Rate"), linewidth = 0.8) +
+      geom_line(data = df, aes(x = years, y = perc_7, colour = "7(%) Initial Withdrawal Rate"), linewidth = 0.8) +
+      geom_line(data = df, aes(x = years, y = perc_8, colour = "8(%) Initial Withdrawal Rate"), linewidth = 0.8) +
+      geom_text(data = final_values, aes(x = years, y = perc_4, label = round(perc_4, 1), color = "4(%) Initial Withdrawal Rate"), vjust = -0.5, hjust = -0.1, size = 6) +
+      geom_text(data = final_values, aes(x = years, y = perc_5, label = round(perc_5, 1), color = "5(%) Initial Withdrawal Rate"), vjust = -0.5, hjust = -0.1, size = 6) +
+      geom_text(data = final_values, aes(x = years, y = perc_6, label = round(perc_6, 1), color = "6(%) Initial Withdrawal Rate"), vjust = -0.5, hjust = -0.1, size = 6) +
+      geom_text(data = final_values, aes(x = years, y = perc_7, label = round(perc_7, 1), color = "7(%) Initial Withdrawal Rate"), vjust = -0.5, hjust = -0.1, size = 6) +
+      geom_text(data = final_values, aes(x = years, y = perc_8, label = round(perc_8, 1), color = "8(%) Initial Withdrawal Rate"), vjust = -0.5, hjust = -0.1, size = 6) +
+      scale_color_manual(
+        name = "Cumulative Probability Functions",
+        values = c(
+          "4(%) Initial Withdrawal Rate" = "green",
+          "5(%) Initial Withdrawal Rate" = "blue",
+          "6(%) Initial Withdrawal Rate" = "black",
+          "7(%) Initial Withdrawal Rate" = "orange",
+          "8(%) Initial Withdrawal Rate" = "red"
+        )
+      ) +
+      theme(
+        text = element_text(size = 24),
+        plot.title = element_text(face = "bold", hjust = 0.5, vjust = 12),
+        panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank(),
+        panel.background = element_blank(),
+        axis.line = element_line(colour = "black"),
+        legend.position = "right",
+        legend.text = element_text(size = 22),
+        plot.caption = element_text(hjust = 0, vjust = -10, size = 11)
+      ) +
+      xlab("Time (Years)") +
+      ylab("Cumulative Probability (%)") +
+      labs(
+        title = "Cumulative Probability of Ruin",
+        subtitle = colnames(returns_xts)[1],
+        caption = "Data Source: Morningstar Direct, HedgeNews Africa, Amity Investment Solutions (Pty) Ltd"
+      )
+    
+    # Clear intermediate objects
+    rm(df, final_values, result)
+    
+    
+  }else{
+    NULL
+  }
+  
+  
+  # Conditional logic to handle ruin plots
+  if (ruin_probabilities == TRUE) {
+    ruin_plot <- ruin_plot_1
+  } else {
+    ruin_plot <- NULL
+  }
+  
+  # Construct the return list
+  return(list(
+    CumulativeReturnsPlot = cumRetPlot,
+    AnnualReturnsPlot = yearly_ret_plot,
+    MaxDrawdownProbPlot = dd_prob_plot,
+    MaxDrawdownHistPlot = drawdownPlot,
+    rollingRetPlot1 = rollingRetPlot1,
+    rollingRetPlot2 = rollingRetPlot2,
+    srPlot1 = srPlot1,
+    srPlot2 = srPlot2,
+    srPlot3 = srPlot3,
+    srPlot4 = srPlot4,
+    ruin_plot = ruin_plot,  # Include the ruin plots based on the condition
+    dd_prob_results = dd_prob_results
+  ))
+  
+}
+
+# Calculate results
+results <- performance_appraisal(returns_xts, 
+                                 horizon_years = horizon_years, 
+                                 n_sim = 100000,
+                                 ruin_probabilities = FALSE)
+
+
+## These plots would need to be visible in the dash
+results$CumulativeReturnsPlot
+results$AnnualReturnsPlot
+results$MaxDrawdownProbPlot # Simulated data
+results$MaxDrawdownHistPlot # Historical data
+results$rollingRetPlot1
+results$rollingRetPlot2
+
+## For quality control plots, sometimes we might want more of these depending on how many funds we want to compare
+## Will never plot these using peer groups or CPI/CPI targets
+results$srPlot1 # Full track record quality control plot
+results$srPlot2 # Rolling window quality control plot
+results$srPlot3
+results$srPlot4
+
+
+
